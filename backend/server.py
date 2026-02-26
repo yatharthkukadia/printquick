@@ -603,6 +603,29 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
                 preview_filename = safe_filename
                 preview_mime_type = "application/pdf"
 
+            # Push to S3 (recommended for production/ECS)
+            s3_key = None
+            preview_s3_key = None
+            if _s3:
+                s3_key = _s3_key("orders", operator_id, order_id, safe_filename)
+                _s3_upload_file(filepath, s3_key, content_type=(file.content_type or "application/octet-stream"))
+
+                prev_path = order_dir / preview_filename
+                preview_s3_key = _s3_key("orders", operator_id, order_id, preview_filename)
+                _s3_upload_file(prev_path, preview_s3_key, content_type=preview_mime_type)
+
+                # Best-effort delete local copies to keep tasks stateless
+                try:
+                    if filepath.exists():
+                        filepath.unlink()
+                except Exception:
+                    pass
+                try:
+                    if prev_path.exists() and prev_path != filepath:
+                        prev_path.unlink()
+                except Exception:
+                    pass
+
             file_infos.append(
                 {
                     "file_id": file_id,
