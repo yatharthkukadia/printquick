@@ -1,5 +1,5 @@
 from fastapi import FastAPI, APIRouter, HTTPException, UploadFile, File, Depends, Header
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -13,6 +13,8 @@ from datetime import datetime, timezone, timedelta
 import bcrypt
 import jwt
 import qrcode
+import boto3
+from botocore.exceptions import ClientError
 import aiofiles
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import shutil
@@ -41,6 +43,70 @@ UPLOAD_DIR = ROOT_DIR / "uploads"
 QR_DIR = ROOT_DIR / "qr_codes"
 UPLOAD_DIR.mkdir(exist_ok=True)
 QR_DIR.mkdir(exist_ok=True)
+
+# ==================== S3 Storage (production) ====================
+# In production (ECS/Fargate), local disk is ephemeral. We store uploads, previews and QR codes in S3 and
+# return short-lived pre-signed URLs (Option A).
+S3_BUCKET = os.environ.get("S3_BUCKET")
+S3_PREFIX = os.environ.get("S3_PREFIX", "printquick")
+S3_URL_EXPIRES_SECONDS = int(os.environ.get("S3_URL_EXPIRES_SECONDS", "300"))
+
+_s3 = boto3.client("s3") if S3_BUCKET else None
+
+
+def _s3_key(*parts: str) -> str:
+    clean = []
+    for p in parts:
+        if not p:
+            continue
+        p = str(p).strip("/")
+        p = p.replace("..", "")
+        clean.append(p)
+    return "/".join([S3_PREFIX.strip("/")] + clean)
+
+
+def _s3_put_bytes(key: str, data: bytes, content_type: Optional[str] = None) -> None:
+    if not _s3:
+        raise RuntimeError("S3 is not configured (missing S3_BUCKET)")
+    extra = {}
+    if content_type:
+        extra["ContentType"] = content_type
+    _s3.put_object(Bucket=S3_BUCKET, Key=key, Body=data, **extra)
+
+
+def _s3_upload_file(local_path: Path, key: str, content_type: Optional[str] = None) -> None:
+    if not _s3:
+        raise RuntimeError("S3 is not configured (missing S3_BUCKET)")
+    extra_args = None
+    if content_type:
+        extra_args = {"ContentType": content_type}
+    if extra_args:
+        _s3.upload_file(str(local_path), S3_BUCKET, key, ExtraArgs=extra_args)
+    else:
+        _s3.upload_file(str(local_path), S3_BUCKET, key)
+
+
+def _s3_presign_get(key: str) -> str:
+    if not _s3:
+        raise RuntimeError("S3 is not configured (missing S3_BUCKET)")
+    return _s3.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": S3_BUCKET, "Key": key},
+        ExpiresIn=S3_URL_EXPIRES_SECONDS,
+    )
+
+
+def _s3_delete_prefix(prefix: str) -> None:
+    """Best-effort delete all keys under a prefix."""
+    if not _s3:
+        return
+    paginator = _s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=prefix):
+        contents = page.get("Contents") or []
+        if not contents:
+            continue
+        objs = [{"Key": obj["Key"]} for obj in contents]
+        _s3.delete_objects(Bucket=S3_BUCKET, Delete={"Objects": objs})
 
 MAX_FILES_PER_ORDER = 10
 MAX_FILE_SIZE = 25 * 1024 * 1024  # 25MB
@@ -290,7 +356,11 @@ def _office_to_pdf(input_path: Path, out_dir: Path) -> Path:
 
 
 def generate_qr_code(operator_id: str) -> str:
-    """Generate QR code for operator and return filename."""
+    """Generate QR code for operator and return filename.
+
+    If S3 is configured, store the QR PNG in S3 and return the filename.
+    Otherwise, store locally under qr_codes/ (dev mode).
+    """
     frontend_url = os.environ.get("FRONTEND_URL", "http://localhost:3000")
     upload_url = f"{frontend_url}/upload/{operator_id}"
 
@@ -301,14 +371,23 @@ def generate_qr_code(operator_id: str) -> str:
     img = qr.make_image(fill_color="black", back_color="white")
 
     filename = f"{operator_id}.png"
-    filepath = QR_DIR / filename
-    img.save(str(filepath))
+
+    if _s3:
+        from io import BytesIO
+
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        _s3_put_bytes(_s3_key("qr", filename), buf.getvalue(), content_type="image/png")
+    else:
+        filepath = QR_DIR / filename
+        img.save(str(filepath))
+
     return filename
 
 
 # ==================== Cleanup Job ====================
 async def cleanup_expired_orders():
-    """Delete orders and files older than RETENTION_MINUTES."""
+    # Delete orders and files older than RETENTION_MINUTES.
     try:
         cutoff_time = datetime.now(timezone.utc) - timedelta(minutes=RETENTION_MINUTES)
         cutoff_iso = cutoff_time.isoformat()
@@ -316,17 +395,25 @@ async def cleanup_expired_orders():
         expired_orders = await db.orders.find({"created_at": {"$lt": cutoff_iso}}, {"_id": 0}).to_list(1000)
         for order in expired_orders:
             order_id = order["order_id"]
-            dir_path = order.get("order_dir")
-            order_dir = Path(dir_path) if dir_path else _order_storage_dir(order.get("operator_id", "UNK"), order_id)
-            if order_dir.exists():
-                shutil.rmtree(order_dir)
-                logger.info(f"Deleted files for order {order_id}")
+            operator_id = order.get("operator_id", "UNK")
+
+            if _s3:
+                prefix = _s3_key("orders", operator_id, order_id)
+                _s3_delete_prefix(prefix)
+                logger.info(f"Deleted S3 files for order {order_id}")
+            else:
+                dir_path = order.get("order_dir")
+                order_dir = Path(dir_path) if dir_path else _order_storage_dir(operator_id, order_id)
+                if order_dir.exists():
+                    shutil.rmtree(order_dir)
+                    logger.info(f"Deleted files for order {order_id}")
 
         result = await db.orders.delete_many({"created_at": {"$lt": cutoff_iso}})
         if result.deleted_count > 0:
             logger.info(f"Cleaned up {result.deleted_count} expired orders")
     except Exception as e:
         logger.error(f"Error in cleanup job: {e}")
+
 
 
 scheduler: Optional[AsyncIOScheduler] = None
@@ -415,6 +502,14 @@ async def get_qr_code(filename: str, download: bool = False):
     # filename is <operator_id>.png
     operator_id = Path(filename).stem
     await _require_active_subscription(operator_id)
+
+    if _s3:
+        key = _s3_key("qr", filename)
+        try:
+            url = _s3_presign_get(key)
+        except ClientError:
+            raise HTTPException(status_code=404, detail="QR code not found")
+        return RedirectResponse(url, status_code=302)
 
     filepath = QR_DIR / filename
     if not filepath.exists():
@@ -518,6 +613,8 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
                     "stored_filename": safe_filename,
                     "preview_filename": preview_filename,
                     "preview_mime_type": preview_mime_type,
+                    "s3_key": s3_key,
+                    "preview_s3_key": preview_s3_key,
                 }
             )
 
@@ -627,6 +724,17 @@ async def get_file(
 
     dir_path = order.get("order_dir")
     order_dir = Path(dir_path) if dir_path else _order_storage_dir(order.get("operator_id", "UNK"), order_id)
+
+    media_type = file_info.get(mime_key, file_info["mime_type"])
+
+    # If using S3 storage, redirect to a short-lived signed URL
+    if _s3 and (file_info.get("preview_s3_key") or file_info.get("s3_key")):
+        key = file_info.get("preview_s3_key") if preview else file_info.get("s3_key")
+        if not key:
+            key = file_info.get("s3_key")
+        if not key:
+            raise HTTPException(status_code=404, detail="File not found")
+        return RedirectResponse(_s3_presign_get(key), status_code=302)
 
     filepath = order_dir / file_info.get(filename_key, file_info["stored_filename"])
     if not filepath.exists():
