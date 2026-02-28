@@ -23,6 +23,12 @@ from pymongo import ReturnDocument
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import letter
 
+# Email & SMS imports
+import httpx
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+import aiosmtplib
+
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
@@ -66,6 +72,14 @@ logger = logging.getLogger(__name__)
 
 
 # ==================== Models ====================
+class RegisterRequestOTP(BaseModel):
+    phone: str
+
+
+class RegisterVerifyOTP(UserRegister):
+    otp: str
+
+
 class UserRegister(BaseModel):
     email: EmailStr
     phone: str
@@ -171,6 +185,69 @@ async def _require_active_subscription(operator_id: str) -> None:
 
 
 # ==================== Auth Helpers ====================
+# ==================== OTP (MSG91) Helpers ====================
+MSG91_AUTHKEY = os.environ.get("MSG91_AUTHKEY")
+MSG91_TEMPLATE_ID = os.environ.get("MSG91_TEMPLATE_ID")
+MSG91_OTP_SENDER = os.environ.get("MSG91_OTP_SENDER")  # optional depending on route
+DEFAULT_COUNTRY_CODE = os.environ.get("DEFAULT_COUNTRY_CODE", "91")
+MSG91_BASE_URL = os.environ.get("MSG91_BASE_URL", "https://control.msg91.com")
+OTP_EXPIRY_MINUTES = int(os.environ.get("OTP_EXPIRY_MINUTES", "10"))
+
+
+def _normalize_phone(raw: str) -> str:
+    """Return digits-only phone in MSG91 format: countrycode+number.
+
+    If user enters a 10-digit number, we prefix DEFAULT_COUNTRY_CODE.
+    """
+    digits = "".join(ch for ch in (raw or "") if ch.isdigit())
+    if len(digits) == 10:
+        digits = f"{DEFAULT_COUNTRY_CODE}{digits}"
+    return digits
+
+
+async def _msg91_send_otp(phone_digits: str) -> None:
+    if not MSG91_AUTHKEY or not MSG91_TEMPLATE_ID:
+        raise HTTPException(status_code=500, detail="MSG91 not configured")
+
+    url = f"{MSG91_BASE_URL}/api/v5/otp"
+    params = {
+        "authkey": MSG91_AUTHKEY,
+        "template_id": MSG91_TEMPLATE_ID,
+        "mobile": phone_digits,
+        "otp_expiry": str(OTP_EXPIRY_MINUTES),
+    }
+    if MSG91_OTP_SENDER:
+        params["sender"] = MSG91_OTP_SENDER
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.get(url, params=params)
+
+    if r.status_code >= 400:
+        raise HTTPException(status_code=502, detail="Failed to send OTP")
+
+
+async def _msg91_verify_otp(phone_digits: str, otp: str) -> None:
+    if not MSG91_AUTHKEY:
+        raise HTTPException(status_code=500, detail="MSG91 not configured")
+
+    url = f"{MSG91_BASE_URL}/api/v5/otp/verify"
+    params = {"authkey": MSG91_AUTHKEY, "mobile": phone_digits, "otp": otp}
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.get(url, params=params)
+
+    if r.status_code >= 400:
+        raise HTTPException(status_code=401, detail="Invalid OTP")
+
+    try:
+        data = r.json()
+    except Exception:
+        data = None
+
+    if isinstance(data, dict) and str(data.get("type", "")).lower() == "error":
+        raise HTTPException(status_code=401, detail=data.get("message") or "Invalid OTP")
+
+
 def hash_password(password: str) -> str:
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
@@ -291,16 +368,39 @@ def _office_to_pdf(input_path: Path, out_dir: Path) -> Path:
 
 
 def generate_qr_code(operator_id: str) -> str:
-    """Generate QR code for operator and return filename."""
+    """Generate high-contrast QR code optimized for instant scanning and auto-redirect.
+    
+    Changes made:
+    1. ERROR_CORRECT_H (30% redundancy) - Scans even if QR is damaged/dirty
+    2. box_size=12 - Larger dots = easier scanning from distance
+    3. '1' bit mode - Pure black/white (no grayscale), maximum contrast
+    4. Full URL scheme check - Ensures phone recognizes as clickable link
+    """
     frontend_url = os.environ.get("FRONTEND_URL", "http://localhost:3000")
     upload_url = f"{frontend_url}/upload/{operator_id}"
-
-    qr = qrcode.QRCode(version=1, box_size=10, border=5)
+    
+    # Ensure URL has scheme so phones recognize it as a web link for auto-redirect
+    if not upload_url.startswith(("http://", "https://")):
+        upload_url = f"https://{upload_url}"
+    
+    # ERROR_CORRECT_H: Highest error correction (30% redundancy)
+    # Allows QR to scan even if partially obscured/damaged
+    qr = qrcode.QRCode(
+        version=None,  # Auto-fit to content
+        error_correction=qrcode.constants.ERROR_CORRECT_H,
+        box_size=12,   # Larger pixels for better distance scanning
+        border=4,      # Standard quiet zone around QR
+    )
     qr.add_data(upload_url)
     qr.make(fit=True)
-
+    
+    # Generate image with explicit colors
     img = qr.make_image(fill_color="black", back_color="white")
-
+    
+    # Convert to 1-bit (pure black/white) - removes grayscale anti-aliasing
+    # Ensures maximum contrast even after printing on low-quality printers
+    img = img.convert('1')
+    
     filename = f"{operator_id}.png"
     filepath = QR_DIR / filename
     img.save(str(filepath))
@@ -350,15 +450,61 @@ async def root():
     return {"message": "PrintQuick API"}
 
 
-@api_router.post("/auth/register", response_model=TokenResponse)
-async def register(user_data: UserRegister):
-    existing = await db.users.find_one({"email": user_data.email}, {"_id": 0})
+@api_router.post("/auth/register/request-otp")
+async def register_request_otp(payload: RegisterRequestOTP):
+    phone_digits = _normalize_phone(payload.phone)
+    if not phone_digits or len(phone_digits) < 11:
+        raise HTTPException(status_code=400, detail="Invalid phone number")
+
+    now = datetime.now(timezone.utc)
+    existing = await db.otp_requests.find_one(
+        {"phone": phone_digits, "purpose": "operator_register", "expires_at": {"$gt": now.isoformat()}},
+        {"_id": 0},
+    )
+    if existing:
+        return {"success": True, "message": "OTP already sent"}
+
+    await _msg91_send_otp(phone_digits)
+
+    doc = {
+        "phone": phone_digits,
+        "purpose": "operator_register",
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(minutes=OTP_EXPIRY_MINUTES)).isoformat(),
+    }
+    await db.otp_requests.insert_one(doc)
+
+    return {"success": True, "message": "OTP sent"}
+
+
+@api_router.post("/auth/register/verify", response_model=TokenResponse)
+async def register_verify(payload: RegisterVerifyOTP):
+    phone_digits = _normalize_phone(payload.phone)
+    if not phone_digits or len(phone_digits) < 11:
+        raise HTTPException(status_code=400, detail="Invalid phone number")
+
+    now = datetime.now(timezone.utc)
+    active_req = await db.otp_requests.find_one(
+        {"phone": phone_digits, "purpose": "operator_register", "expires_at": {"$gt": now.isoformat()}},
+        {"_id": 0},
+    )
+    if not active_req:
+        raise HTTPException(status_code=400, detail="OTP expired. Please request again")
+
+    await _msg91_verify_otp(phone_digits, payload.otp)
+    await db.otp_requests.delete_many({"phone": phone_digits, "purpose": "operator_register"})
+
+    existing = await db.users.find_one({"email": payload.email}, {"_id": 0})
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
 
+    existing_phone = await db.users.find_one({"phone": phone_digits}, {"_id": 0})
+    if existing_phone:
+        raise HTTPException(status_code=400, detail="Phone already registered")
+
     user_id = str(uuid.uuid4())
     operator_id = await _generate_unique_operator_code()
-    password_hash = hash_password(user_data.password)
+    password_hash = hash_password(payload.password)
 
     qr_filename = generate_qr_code(operator_id)
 
@@ -368,19 +514,20 @@ async def register(user_data: UserRegister):
     qr_code_url = f"{backend_url}/api/qr/{qr_filename}"
     upload_url = f"{frontend_url}/upload/{operator_id}"
 
-    now = datetime.now(timezone.utc)
     user_doc = {
         "id": user_id,
-        "email": user_data.email,
-        "phone": user_data.phone,
-        "shop_name": user_data.shop_name,
-        "operator_name": user_data.operator_name,
-        "location": user_data.location,
+        "email": payload.email,
+        "phone": phone_digits,
+        "phone_verified": True,
+        "phone_verified_at": now.isoformat(),
+        "shop_name": payload.shop_name,
+        "operator_name": payload.operator_name,
+        "location": payload.location,
         "password_hash": password_hash,
         "operator_id": operator_id,
         "qr_code_url": qr_code_url,
         "upload_url": upload_url,
-        "subscription_status": "trial",  # 30-day free trial by default
+        "subscription_status": "trial",
         "trial_ends_at": (now + timedelta(days=30)).isoformat(),
         "created_at": now.isoformat(),
     }

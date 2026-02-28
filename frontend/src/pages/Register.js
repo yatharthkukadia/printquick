@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import { Mail, Lock, Phone, Store, Printer, User, MapPin } from "lucide-react";
+import { Mail, Lock, Phone, Store, Printer, User, MapPin, KeyRound } from "lucide-react";
 import { toast } from "sonner";
 import api from "../utils/api";
 import { Button } from "../components/ui/button";
@@ -10,6 +10,9 @@ import { Label } from "../components/ui/label";
 const Register = () => {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
+  const [otpSent, setOtpSent] = useState(false);
+  const [otp, setOtp] = useState("");
+
   const [formData, setFormData] = useState({
     email: "",
     phone: "",
@@ -19,24 +22,38 @@ const Register = () => {
     shop_name: "",
   });
 
-  const handleSubmit = async (e) => {
+  const handleChange = (e) => {
+    setFormData({ ...formData, [e.target.name]: e.target.value });
+  };
+
+  const handleSendOtp = async (e) => {
     e.preventDefault();
     setLoading(true);
     try {
-      const response = await api.post("/auth/register", formData);
-      localStorage.setItem("token", response.data.access_token);
-      localStorage.setItem("user", JSON.stringify(response.data.user));
-      toast.success("Account created! Your QR code is ready.");
-      navigate("/dashboard");
+      await api.post("/auth/register/request-otp", { phone: formData.phone });
+      setOtpSent(true);
+      toast.success("OTP sent to your phone");
     } catch (error) {
-      toast.error(error.response?.data?.detail || "Registration failed");
+      toast.error(error.response?.data?.detail || "Failed to send OTP");
     } finally {
       setLoading(false);
     }
   };
 
-  const handleChange = (e) => {
-    setFormData({ ...formData, [e.target.name]: e.target.value });
+  const handleVerifyAndRegister = async (e) => {
+    e.preventDefault();
+    setLoading(true);
+    try {
+      const response = await api.post("/auth/register/verify", { ...formData, otp });
+      localStorage.setItem("token", response.data.access_token);
+      localStorage.setItem("user", JSON.stringify(response.data.user));
+      toast.success("Phone verified! Account created.");
+      navigate("/dashboard");
+    } catch (error) {
+      toast.error(error.response?.data?.detail || "Verification failed");
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -60,9 +77,7 @@ const Register = () => {
           <p className="text-2xl font-semibold text-white mb-4">
             Start your print shop <br /> journey today
           </p>
-          <p className="text-white/90 text-lg">
-            Get your permanent QR code instantly and start accepting orders.
-          </p>
+          <p className="text-white/90 text-lg">Get your permanent QR code instantly and start accepting orders.</p>
         </div>
       </div>
 
@@ -77,7 +92,7 @@ const Register = () => {
             <p className="text-gray-600">Join PrintQuick as an operator</p>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-5">
+          <form onSubmit={otpSent ? handleVerifyAndRegister : handleSendOtp} className="space-y-5">
             <div className="space-y-2">
               <Label htmlFor="operator_name" className="text-sm font-medium text-gray-700">
                 Operator Name
@@ -92,6 +107,7 @@ const Register = () => {
                   value={formData.operator_name}
                   onChange={handleChange}
                   required
+                  disabled={otpSent}
                   className="pl-10 bg-white border-gray-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 rounded-xl h-12"
                   data-testid="register-operator-name-input"
                 />
@@ -112,6 +128,7 @@ const Register = () => {
                   value={formData.email}
                   onChange={handleChange}
                   required
+                  disabled={otpSent}
                   className="pl-10 bg-white border-gray-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 rounded-xl h-12"
                   data-testid="register-email-input"
                 />
@@ -128,10 +145,11 @@ const Register = () => {
                   id="phone"
                   name="phone"
                   type="tel"
-                  placeholder="+1 234 567 8900"
+                  placeholder="10-digit number or countrycode+number"
                   value={formData.phone}
                   onChange={handleChange}
                   required
+                  disabled={otpSent}
                   className="pl-10 bg-white border-gray-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 rounded-xl h-12"
                   data-testid="register-phone-input"
                 />
@@ -152,6 +170,7 @@ const Register = () => {
                   value={formData.location}
                   onChange={handleChange}
                   required
+                  disabled={otpSent}
                   className="pl-10 bg-white border-gray-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 rounded-xl h-12"
                   data-testid="register-location-input"
                 />
@@ -171,6 +190,7 @@ const Register = () => {
                   placeholder="My Print Shop"
                   value={formData.shop_name}
                   onChange={handleChange}
+                  disabled={otpSent}
                   className="pl-10 bg-white border-gray-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 rounded-xl h-12"
                   data-testid="register-shop-name-input"
                 />
@@ -191,11 +211,37 @@ const Register = () => {
                   value={formData.password}
                   onChange={handleChange}
                   required
+                  disabled={otpSent}
                   className="pl-10 bg-white border-gray-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 rounded-xl h-12"
                   data-testid="register-password-input"
                 />
               </div>
             </div>
+
+            {otpSent && (
+              <div className="space-y-2">
+                <Label htmlFor="otp" className="text-sm font-medium text-gray-700">
+                  OTP
+                </Label>
+                <div className="relative">
+                  <KeyRound className="absolute left-3 top-1/2 transform -translate-y-1/2 w-5 h-5 text-gray-400" />
+                  <Input
+                    id="otp"
+                    name="otp"
+                    type="text"
+                    placeholder="Enter OTP"
+                    value={otp}
+                    onChange={(e) => setOtp(e.target.value)}
+                    required
+                    className="pl-10 bg-white border-gray-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 rounded-xl h-12"
+                    data-testid="register-otp-input"
+                  />
+                </div>
+                <p className="text-xs text-gray-500">
+                  Didn’t get it? You can go back and resend after a few seconds.
+                </p>
+              </div>
+            )}
 
             <Button
               type="submit"
@@ -203,18 +249,35 @@ const Register = () => {
               className="w-full h-12 bg-indigo-600 hover:bg-indigo-700 text-white font-medium rounded-full transition-transform hover:scale-105 active:scale-95 shadow-lg shadow-indigo-600/30"
               data-testid="register-submit-button"
             >
-              {loading ? "Creating account..." : "Create account"}
+              {loading
+                ? otpSent
+                  ? "Verifying..."
+                  : "Sending OTP..."
+                : otpSent
+                  ? "Verify & Create account"
+                  : "Send OTP"}
             </Button>
+
+            {otpSent && (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={loading}
+                onClick={() => {
+                  setOtpSent(false);
+                  setOtp("");
+                }}
+                className="w-full h-12 rounded-full"
+              >
+                Edit details
+              </Button>
+            )}
           </form>
 
           <div className="mt-6 text-center">
             <p className="text-gray-600">
               Already have an account?{" "}
-              <Link
-                to="/login"
-                className="text-indigo-600 hover:text-indigo-700 font-medium"
-                data-testid="login-link"
-              >
+              <Link to="/login" className="text-indigo-600 hover:text-indigo-700 font-medium" data-testid="login-link">
                 Sign in
               </Link>
             </p>
