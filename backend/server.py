@@ -72,14 +72,6 @@ logger = logging.getLogger(__name__)
 
 
 # ==================== Models ====================
-class RegisterRequestOTP(BaseModel):
-    phone: str
-
-
-class RegisterVerifyOTP(UserRegister):
-    otp: str
-
-
 class UserRegister(BaseModel):
     email: EmailStr
     phone: str
@@ -502,61 +494,16 @@ async def root():
     return {"message": "PrintQuick API"}
 
 
-@api_router.post("/auth/register/request-otp")
-async def register_request_otp(payload: RegisterRequestOTP):
-    phone_digits = _normalize_phone(payload.phone)
-    if not phone_digits or len(phone_digits) < 11:
-        raise HTTPException(status_code=400, detail="Invalid phone number")
-
-    now = datetime.now(timezone.utc)
-    existing = await db.otp_requests.find_one(
-        {"phone": phone_digits, "purpose": "operator_register", "expires_at": {"$gt": now.isoformat()}},
-        {"_id": 0},
-    )
-    if existing:
-        return {"success": True, "message": "OTP already sent"}
-
-    await _msg91_send_otp(phone_digits)
-
-    doc = {
-        "phone": phone_digits,
-        "purpose": "operator_register",
-        "created_at": now.isoformat(),
-        "expires_at": (now + timedelta(minutes=OTP_EXPIRY_MINUTES)).isoformat(),
-    }
-    await db.otp_requests.insert_one(doc)
-
-    return {"success": True, "message": "OTP sent"}
-
-
-@api_router.post("/auth/register/verify", response_model=TokenResponse)
-async def register_verify(payload: RegisterVerifyOTP):
-    phone_digits = _normalize_phone(payload.phone)
-    if not phone_digits or len(phone_digits) < 11:
-        raise HTTPException(status_code=400, detail="Invalid phone number")
-
-    now = datetime.now(timezone.utc)
-    active_req = await db.otp_requests.find_one(
-        {"phone": phone_digits, "purpose": "operator_register", "expires_at": {"$gt": now.isoformat()}},
-        {"_id": 0},
-    )
-    if not active_req:
-        raise HTTPException(status_code=400, detail="OTP expired. Please request again")
-
-    await _msg91_verify_otp(phone_digits, payload.otp)
-    await db.otp_requests.delete_many({"phone": phone_digits, "purpose": "operator_register"})
-
-    existing = await db.users.find_one({"email": payload.email}, {"_id": 0})
+@api_router.post("/auth/register", response_model=TokenResponse)
+async def register(user_data: UserRegister):
+    """Register operator without phone verification (email verification only)."""
+    existing = await db.users.find_one({"email": user_data.email}, {"_id": 0})
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
 
-    existing_phone = await db.users.find_one({"phone": phone_digits}, {"_id": 0})
-    if existing_phone:
-        raise HTTPException(status_code=400, detail="Phone already registered")
-
     user_id = str(uuid.uuid4())
     operator_id = await _generate_unique_operator_code()
-    password_hash = hash_password(payload.password)
+    password_hash = hash_password(user_data.password)
 
     qr_filename = generate_qr_code(operator_id)
 
@@ -566,17 +513,20 @@ async def register_verify(payload: RegisterVerifyOTP):
     qr_code_url = f"{backend_url}/api/qr/{qr_filename}"
     upload_url = f"{frontend_url}/upload/{operator_id}"
 
+    now = datetime.now(timezone.utc)
+    phone_digits = _normalize_phone(user_data.phone)
+
     user_doc = {
         "id": user_id,
-        "email": payload.email,
+        "email": user_data.email,
         "email_verified": False,
         "email_verified_at": None,
         "phone": phone_digits,
-        "phone_verified": True,
-        "phone_verified_at": now.isoformat(),
-        "shop_name": payload.shop_name,
-        "operator_name": payload.operator_name,
-        "location": payload.location,
+        "phone_verified": False,
+        "phone_verified_at": None,
+        "shop_name": user_data.shop_name,
+        "operator_name": user_data.operator_name,
+        "location": user_data.location,
         "password_hash": password_hash,
         "operator_id": operator_id,
         "qr_code_url": qr_code_url,
@@ -590,9 +540,9 @@ async def register_verify(payload: RegisterVerifyOTP):
 
     # Send email verification link (best-effort)
     try:
-        token = _create_email_verify_token(user_id, payload.email)
+        token = _create_email_verify_token(user_id, user_data.email)
         verify_url = f"{frontend_url}/verify-email?token={token}"
-        await _send_email_verification(payload.email, verify_url)
+        await _send_email_verification(user_data.email, verify_url)
     except Exception as e:
         logger.error(f"Email verification send failed: {e}")
 
