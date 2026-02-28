@@ -23,11 +23,9 @@ const Register = () => {
     e.preventDefault();
     setLoading(true);
     try {
-      const response = await api.post("/auth/register", formData);
-      localStorage.setItem("token", response.data.access_token);
-      localStorage.setItem("user", JSON.stringify(response.data.user));
-      toast.success("Account created. Please verify your email (check inbox). ");
-      navigate("/dashboard");
+      await api.post("/auth/register", formData);
+      toast.success("Registration successful. Check your email to verify, then login.");
+      navigate("/login");
     } catch (error) {
       toast.error(error.response?.data?.detail || "Registration failed");
     } finally {

@@ -494,9 +494,12 @@ async def root():
     return {"message": "PrintQuick API"}
 
 
-@api_router.post("/auth/register", response_model=TokenResponse)
+@api_router.post("/auth/register")
 async def register(user_data: UserRegister):
-    """Register operator without phone verification (email verification only)."""
+    """Register operator and send verification email.
+
+    Account is created in DB, but user cannot login until email is verified.
+    """
     existing = await db.users.find_one({"email": user_data.email}, {"_id": 0})
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
@@ -539,16 +542,12 @@ async def register(user_data: UserRegister):
     await db.users.insert_one(user_doc)
 
     # Send email verification link (best-effort)
-    try:
-        token = _create_email_verify_token(user_id, user_data.email)
-        verify_url = f"{frontend_url}/verify-email?token={token}"
-        await _send_email_verification(user_data.email, verify_url)
-    except Exception as e:
-        logger.error(f"Email verification send failed: {e}")
+    token = _create_email_verify_token(user_id, user_data.email)
+    verify_url = f"{frontend_url}/verify-email?token={token}"
+    await _send_email_verification(user_data.email, verify_url)
 
-    token = create_access_token(user_id)
-    user_doc.pop("password_hash")
-    return TokenResponse(access_token=token, user=UserResponse(**user_doc))
+    # IMPORTANT: do NOT issue access token until email is verified
+    return {"success": True, "message": "Registration received. Please verify your email to login."}
 
 
 @api_router.post("/auth/login", response_model=TokenResponse)
@@ -556,6 +555,9 @@ async def login(credentials: UserLogin):
     user = await db.users.find_one({"email": credentials.email}, {"_id": 0})
     if not user or not verify_password(credentials.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    if user.get("email_verified") is not True:
+        raise HTTPException(status_code=403, detail="Email not verified")
 
     token = create_access_token(user["id"])
     user.pop("password_hash")
@@ -607,6 +609,28 @@ async def resend_email_verification(current_user: dict = Depends(get_current_use
     token = _create_email_verify_token(current_user["id"], current_user["email"])
     verify_url = f"{frontend_url}/verify-email?token={token}"
     await _send_email_verification(current_user["email"], verify_url)
+    return {"success": True, "message": "Verification email sent"}
+
+
+@api_router.post("/auth/email/resend-public")
+async def resend_email_verification_public(payload: dict):
+    """Resend verification email without requiring login (since login is blocked until verified)."""
+    email = (payload.get("email") or "").strip().lower()
+    if not email:
+        raise HTTPException(status_code=400, detail="Email is required")
+
+    user = await db.users.find_one({"email": email}, {"_id": 0})
+    if not user:
+        # Don't leak which emails exist
+        return {"success": True, "message": "If the email exists, a verification link has been sent"}
+
+    if user.get("email_verified") is True:
+        return {"success": True, "message": "Email already verified"}
+
+    frontend_url = os.environ.get("FRONTEND_URL", "http://localhost:3000")
+    token = _create_email_verify_token(user["id"], user["email"])
+    verify_url = f"{frontend_url}/verify-email?token={token}"
+    await _send_email_verification(user["email"], verify_url)
     return {"success": True, "message": "Verification email sent"}
 
 
