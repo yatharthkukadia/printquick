@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import {
   ArrowLeft,
@@ -23,35 +23,33 @@ const OrderDetail = () => {
   const navigate = useNavigate();
   const [order, setOrder] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [selectedFile, setSelectedFile] = useState(null);
+  const [selectedFileId, setSelectedFileId] = useState(null);
+  const orderRef = useRef(null);
   const [previewError, setPreviewError] = useState({});
 
   useEffect(() => {
     fetchOrder();
 
-    // If a preview is pending, keep polling to pick up when it becomes ready.
     const t = setInterval(() => {
-      if (!order) return;
-      const hasPending = (order.files || []).some((f) => f.preview_status === "pending");
+      const o = orderRef.current;
+      if (!o) return;
+      const hasPending = (o.files || []).some((f) => f.preview_status === "pending");
       if (hasPending) fetchOrder(true);
     }, 1500);
 
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orderId, order]);
+  }, [orderId]);
 
   const fetchOrder = async (silent = false) => {
     try {
       const response = await api.get(`/orders/${orderId}`);
       setOrder(response.data);
+      orderRef.current = response.data;
 
-      // Keep current selection stable while polling
-      if (response.data.files.length > 0) {
-        const currentId = selectedFile?.file_id;
-        const nextSelected = currentId
-          ? response.data.files.find((f) => f.file_id === currentId) || response.data.files[0]
-          : response.data.files[0];
-        setSelectedFile(nextSelected);
+      // Initialize selection once
+      if (!selectedFileId && response.data.files.length > 0) {
+        setSelectedFileId(response.data.files[0].file_id);
       }
     } catch {
       if (!silent) {
@@ -62,6 +60,11 @@ const OrderDetail = () => {
       setLoading(false);
     }
   };
+
+  const selectedFile = useMemo(() => {
+    if (!order || !selectedFileId) return null;
+    return (order.files || []).find((f) => f.file_id === selectedFileId) || null;
+  }, [order, selectedFileId]);
 
   const getFileIcon = (mimeType) => {
     if (mimeType.startsWith("image/")) return ImageIcon;
@@ -211,12 +214,12 @@ const OrderDetail = () => {
               <CardContent className="space-y-2">
                 {order.files.map((file) => {
                   const Icon = getFileIcon(file.mime_type);
-                  const isSelected = selectedFile?.file_id === file.file_id;
+                  const isSelected = selectedFileId === file.file_id;
                   return (
                     <div
                       key={file.file_id}
                       onClick={async () => {
-                        setSelectedFile(file);
+                        setSelectedFileId(file.file_id);
                         if (file.preview_status === "pending") {
                           try {
                             await api.post(`/orders/${orderId}/files/${file.file_id}/prepare-preview`);
