@@ -3,6 +3,7 @@ import { useNavigate, Link } from "react-router-dom";
 import { Mail, Lock, Phone, Store, Printer, User, MapPin } from "lucide-react";
 import { toast } from "sonner";
 import api from "../utils/api";
+import { getApiErrorMessage } from "../utils/error";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
@@ -27,7 +28,7 @@ const Register = () => {
       toast.success("Registration successful. Check your email to verify, then login.");
       navigate("/login");
     } catch (error) {
-      toast.error(error.response?.data?.detail || "Registration failed");
+      toast.error(getApiErrorMessage(error, "Registration failed"));
     } finally {
       setLoading(false);
     }

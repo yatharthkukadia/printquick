@@ -3,6 +3,7 @@ import { useNavigate, Link } from "react-router-dom";
 import { Mail, Lock, Printer } from "lucide-react";
 import { toast } from "sonner";
 import api from "../utils/api";
+import { getApiErrorMessage } from "../utils/error";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
@@ -22,7 +23,7 @@ const Login = () => {
       toast.success("Welcome back!");
       navigate("/dashboard");
     } catch (error) {
-      toast.error(error.response?.data?.detail || "Login failed");
+      toast.error(getApiErrorMessage(error, "Login failed"));
     } finally {
       setLoading(false);
     }
