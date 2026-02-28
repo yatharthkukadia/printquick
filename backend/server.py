@@ -56,8 +56,7 @@ RETENTION_MINUTES = 15
 
 # Preview conversion settings
 # NOTE: LibreOffice can be unstable with high parallelism on Windows.
-# If you want faster "next two ready" behavior, try 2.
-MAX_CONCURRENT_CONVERSIONS = int(os.environ.get("MAX_CONCURRENT_CONVERSIONS", "2"))
+MAX_CONCURRENT_CONVERSIONS = int(os.environ.get("MAX_CONCURRENT_CONVERSIONS", "1"))
 
 OPERATOR_CODE_LEN = 4
 ORDER_CODE_WIDTH = 4
@@ -773,7 +772,6 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
     order_dir.mkdir(exist_ok=True)
 
     file_infos = []
-    first_converted = False
 
     try:
         for file in files:
@@ -803,28 +801,10 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
             preview_mime_type = file.content_type or "application/octet-stream"
 
             if file_ext in CONVERT_TO_PDF_EXTS:
+                # Conversion happens on-demand when operator clicks the file.
+                preview_status = "pending"
                 preview_filename = f"{file_id}.pdf"
                 preview_mime_type = "application/pdf"
-
-                if not first_converted:
-                    # Convert ONE file during upload so operator sees an immediate preview.
-                    dst_pdf_path = order_dir / preview_filename
-                    try:
-                        if file_ext == ".txt":
-                            await asyncio.to_thread(_txt_to_pdf, filepath, dst_pdf_path)
-                        else:
-                            converted_pdf = await asyncio.to_thread(_office_to_pdf, filepath, order_dir)
-                            if converted_pdf.name != preview_filename:
-                                shutil.move(str(converted_pdf), str(dst_pdf_path))
-                        preview_status = "ready"
-                        first_converted = True
-                    except Exception as e:
-                        logger.error(f"Initial preview conversion failed for {file.filename}: {e}")
-                        preview_status = "failed"
-                        preview_error = str(e)[:300]
-                else:
-                    # Remaining conversions are on-demand + prefetched.
-                    preview_status = "pending"
 
             elif file_ext in IMAGE_EXTS:
                 preview_filename = safe_filename
@@ -922,11 +902,9 @@ async def get_order(order_id: str, current_user: dict = Depends(get_current_user
 
 @api_router.post("/orders/{order_id}/files/{file_id}/prepare-preview")
 async def prepare_preview(order_id: str, file_id: str, current_user: dict = Depends(get_current_user)):
-    """On-demand preview conversion with lookahead prefetch.
+    """On-demand preview conversion.
 
-    Behavior:
-      - If clicked file is pending, convert it.
-      - Always prefetch next TWO pending previews after the clicked file.
+    Only converts the clicked file if it's pending.
     """
     operator_id = current_user["operator_id"]
     order = await db.orders.find_one({"order_id": order_id, "operator_id": operator_id}, {"_id": 0})
@@ -934,28 +912,14 @@ async def prepare_preview(order_id: str, file_id: str, current_user: dict = Depe
         raise HTTPException(status_code=404, detail="Order not found")
 
     files = order.get("files", [])
-    idx = next((i for i, f in enumerate(files) if f.get("file_id") == file_id), None)
-    if idx is None:
+    f = next((x for x in files if x.get("file_id") == file_id), None)
+    if not f:
         raise HTTPException(status_code=404, detail="File not found")
 
-    # Convert requested file if pending
-    if files[idx].get("preview_status") == "pending":
+    if f.get("preview_status") == "pending":
         asyncio.create_task(_convert_single_preview(order_id, operator_id, file_id))
 
-    # Prefetch next two pending files (best-effort)
-    next_two: list[str] = []
-    for f in files[idx + 1 :]:
-        if f.get("preview_status") == "pending":
-            fid = f.get("file_id")
-            if fid:
-                next_two.append(fid)
-        if len(next_two) >= 2:
-            break
-
-    for fid in next_two:
-        asyncio.create_task(_convert_single_preview(order_id, operator_id, fid))
-
-    return {"success": True, "prefetch": next_two}
+    return {"success": True}
 
 
 @api_router.get("/orders/{order_id}/files/{file_id}")
