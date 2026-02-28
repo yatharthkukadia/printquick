@@ -80,6 +80,22 @@ class UserRegister(BaseModel):
     location: str
     shop_name: Optional[str] = None
 
+    @staticmethod
+    def _validate_password(pw: str) -> None:
+        if pw is None:
+            raise ValueError("Password is required")
+        if len(pw) < 8 or len(pw) > 16:
+            raise ValueError("Password must be 8-16 characters long")
+        if not any(ch.isdigit() for ch in pw):
+            raise ValueError("Password must contain at least one number")
+        specials = set("!@#$%^&*()-_=+[]{};:'\",.<>/?\\|`~")
+        if not any(ch in specials for ch in pw):
+            raise ValueError("Password must contain at least one special character")
+
+    # pydantic v2 hook
+    def model_post_init(self, __context):
+        self._validate_password(self.password)
+
 
 class UserLogin(BaseModel):
     email: EmailStr
