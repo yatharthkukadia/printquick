@@ -47,7 +47,7 @@ const Register = () => {
       const response = await api.post("/auth/register/verify", { ...formData, otp });
       localStorage.setItem("token", response.data.access_token);
       localStorage.setItem("user", JSON.stringify(response.data.user));
-      toast.success("Phone verified! Account created.");
+      toast.success("Phone verified! Account created. Please verify your email (check inbox). ");
       navigate("/dashboard");
     } catch (error) {
       toast.error(error.response?.data?.detail || "Verification failed");

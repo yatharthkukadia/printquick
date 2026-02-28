@@ -99,7 +99,11 @@ class UserResponse(BaseModel):
 
     id: str
     email: str
+    email_verified: Optional[bool] = None
+    email_verified_at: Optional[str] = None
     phone: str
+    phone_verified: Optional[bool] = None
+    phone_verified_at: Optional[str] = None
     shop_name: Optional[str] = None
     operator_name: str
     location: str
@@ -192,6 +196,54 @@ MSG91_OTP_SENDER = os.environ.get("MSG91_OTP_SENDER")  # optional depending on r
 DEFAULT_COUNTRY_CODE = os.environ.get("DEFAULT_COUNTRY_CODE", "91")
 MSG91_BASE_URL = os.environ.get("MSG91_BASE_URL", "https://control.msg91.com")
 OTP_EXPIRY_MINUTES = int(os.environ.get("OTP_EXPIRY_MINUTES", "10"))
+
+# ==================== Email Verification Helpers ====================
+EMAIL_VERIFY_EXPIRY_HOURS = int(os.environ.get("EMAIL_VERIFY_EXPIRY_HOURS", "24"))
+
+
+def _create_email_verify_token(user_id: str, email: str) -> str:
+    payload = {
+        "purpose": "email_verify",
+        "user_id": user_id,
+        "email": email,
+        "exp": datetime.now(timezone.utc) + timedelta(hours=EMAIL_VERIFY_EXPIRY_HOURS),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+async def _send_email_verification(email: str, verify_url: str) -> None:
+    host = os.environ.get("SMTP_HOST")
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    user = os.environ.get("SMTP_USER")
+    password = os.environ.get("SMTP_PASS")
+    from_addr = os.environ.get("SMTP_FROM") or user
+
+    if not (host and user and password and from_addr):
+        # Email is optional; fail loudly so you notice in dev
+        raise HTTPException(status_code=500, detail="SMTP not configured")
+
+    subject = "Verify your PrintQuick email"
+    html = f"""
+    <p>Welcome to PrintQuick.</p>
+    <p>Please verify your email by clicking the link below:</p>
+    <p><a href=\"{verify_url}\">Verify Email</a></p>
+    <p>This link expires in {EMAIL_VERIFY_EXPIRY_HOURS} hours.</p>
+    """
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = from_addr
+    msg["To"] = email
+    msg.attach(MIMEText(html, "html"))
+
+    await aiosmtplib.send(
+        msg,
+        hostname=host,
+        port=port,
+        start_tls=True,
+        username=user,
+        password=password,
+    )
 
 
 def _normalize_phone(raw: str) -> str:
@@ -517,6 +569,8 @@ async def register_verify(payload: RegisterVerifyOTP):
     user_doc = {
         "id": user_id,
         "email": payload.email,
+        "email_verified": False,
+        "email_verified_at": None,
         "phone": phone_digits,
         "phone_verified": True,
         "phone_verified_at": now.isoformat(),
@@ -533,6 +587,14 @@ async def register_verify(payload: RegisterVerifyOTP):
     }
 
     await db.users.insert_one(user_doc)
+
+    # Send email verification link (best-effort)
+    try:
+        token = _create_email_verify_token(user_id, payload.email)
+        verify_url = f"{frontend_url}/verify-email?token={token}"
+        await _send_email_verification(payload.email, verify_url)
+    except Exception as e:
+        logger.error(f"Email verification send failed: {e}")
 
     token = create_access_token(user_id)
     user_doc.pop("password_hash")
@@ -554,6 +616,48 @@ async def login(credentials: UserLogin):
 async def get_me(current_user: dict = Depends(get_current_user)):
     current_user.pop("password_hash", None)
     return UserResponse(**current_user)
+
+
+@api_router.get("/auth/email/verify")
+async def verify_email(token: str):
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=400, detail="Verification link expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=400, detail="Invalid verification link")
+
+    if payload.get("purpose") != "email_verify":
+        raise HTTPException(status_code=400, detail="Invalid verification token")
+
+    user_id = payload.get("user_id")
+    email = payload.get("email")
+    if not user_id or not email:
+        raise HTTPException(status_code=400, detail="Invalid verification token")
+
+    now = datetime.now(timezone.utc)
+    user = await db.users.find_one_and_update(
+        {"id": user_id, "email": email},
+        {"$set": {"email_verified": True, "email_verified_at": now.isoformat()}},
+        return_document=ReturnDocument.AFTER,
+        projection={"_id": 0},
+    )
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    return {"success": True, "message": "Email verified"}
+
+
+@api_router.post("/auth/email/resend")
+async def resend_email_verification(current_user: dict = Depends(get_current_user)):
+    if current_user.get("email_verified") is True:
+        return {"success": True, "message": "Email already verified"}
+
+    frontend_url = os.environ.get("FRONTEND_URL", "http://localhost:3000")
+    token = _create_email_verify_token(current_user["id"], current_user["email"])
+    verify_url = f"{frontend_url}/verify-email?token={token}"
+    await _send_email_verification(current_user["email"], verify_url)
+    return {"success": True, "message": "Verification email sent"}
 
 
 @api_router.get("/qr/{filename}")
