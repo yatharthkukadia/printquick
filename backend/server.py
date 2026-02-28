@@ -1,5 +1,5 @@
 from fastapi import FastAPI, APIRouter, HTTPException, UploadFile, File, Depends, Header
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -29,6 +29,8 @@ import httpx
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import aiosmtplib
+import boto3
+import json
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -44,10 +46,17 @@ JWT_ALGORITHM = "HS256"
 JWT_EXPIRY_HOURS = 24 * 7  # 7 days
 
 # File upload configuration
-UPLOAD_DIR = ROOT_DIR / "uploads"
+UPLOAD_DIR = ROOT_DIR / "uploads"  # legacy local storage (kept for dev, not used in S3 mode)
 QR_DIR = ROOT_DIR / "qr_codes"
 UPLOAD_DIR.mkdir(exist_ok=True)
 QR_DIR.mkdir(exist_ok=True)
+
+AWS_REGION = os.environ.get("AWS_REGION", "ap-south-1")
+S3_BUCKET = os.environ.get("S3_BUCKET")
+SQS_QUEUE_URL = os.environ.get("SQS_QUEUE_URL")
+
+_s3 = boto3.client("s3", region_name=AWS_REGION)
+_sqs = boto3.client("sqs", region_name=AWS_REGION)
 
 
 MAX_FILES_PER_ORDER = 10
@@ -142,9 +151,16 @@ class FileInfo(BaseModel):
     size: int
     mime_type: str
     uploaded_at: str
+
+    # S3 keys
+    stored_s3_key: Optional[str] = None
+    preview_s3_key: Optional[str] = None
+
+    # For backward compatibility with older UI code
     preview_filename: str
     preview_mime_type: str
-    preview_status: Optional[str] = None  # pending|ready|failed
+
+    preview_status: Optional[str] = None  # pending|converting|ready|failed
     preview_error: Optional[str] = None
 
 
@@ -438,64 +454,23 @@ def _office_to_pdf(input_path: Path, out_dir: Path) -> Path:
 _CONVERT_SEM = asyncio.Semaphore(MAX_CONCURRENT_CONVERSIONS)
 
 
-async def _convert_single_preview(order_id: str, operator_id: str, file_id: str) -> None:
-    """Convert a single file's preview if it's pending."""
-    async with _CONVERT_SEM:
-        try:
-            order = await db.orders.find_one({"order_id": order_id, "operator_id": operator_id}, {"_id": 0})
-            if not order:
-                return
+def _require_s3_configured() -> None:
+    if not S3_BUCKET:
+        raise HTTPException(status_code=500, detail="S3_BUCKET not configured")
 
-            f = next((x for x in order.get("files", []) if x.get("file_id") == file_id), None)
-            if not f or f.get("preview_status") != "pending":
-                return
 
-            dir_path = order.get("order_dir")
-            order_dir = Path(dir_path) if dir_path else _order_storage_dir(operator_id, order_id)
+def _require_sqs_configured() -> None:
+    if not SQS_QUEUE_URL:
+        raise HTTPException(status_code=500, detail="SQS_QUEUE_URL not configured")
 
-            stored = f.get("stored_filename")
-            if not stored:
-                return
 
-            src_path = order_dir / stored
-            dst_pdf_name = f"{file_id}.pdf"
-            dst_pdf_path = order_dir / dst_pdf_name
+def _s3_key_upload(operator_id: str, order_id: str, file_id: str, ext: str) -> str:
+    ext = ext if ext.startswith(".") else f".{ext}"
+    return f"uploads/{operator_id}/{order_id}/{file_id}{ext}"
 
-            try:
-                ext = Path(stored).suffix.lower()
-                if ext == ".txt":
-                    await asyncio.to_thread(_txt_to_pdf, src_path, dst_pdf_path)
-                else:
-                    converted_pdf = await asyncio.to_thread(_office_to_pdf, src_path, order_dir)
-                    if converted_pdf.name != dst_pdf_name:
-                        shutil.move(str(converted_pdf), str(dst_pdf_path))
 
-                await db.orders.update_one(
-                    {"order_id": order_id, "operator_id": operator_id, "files.file_id": file_id},
-                    {
-                        "$set": {
-                            "files.$.preview_filename": dst_pdf_name,
-                            "files.$.preview_mime_type": "application/pdf",
-                            "files.$.preview_status": "ready",
-                            "files.$.preview_error": None,
-                        }
-                    },
-                )
-
-            except Exception as e:
-                logger.error(f"Preview conversion failed for order={order_id} file={file_id}: {e}")
-                await db.orders.update_one(
-                    {"order_id": order_id, "operator_id": operator_id, "files.file_id": file_id},
-                    {
-                        "$set": {
-                            "files.$.preview_status": "failed",
-                            "files.$.preview_error": str(e)[:300],
-                        }
-                    },
-                )
-
-        except Exception as e:
-            logger.error(f"Background conversion failed for order={order_id} file={file_id}: {e}")
+def _s3_key_preview(operator_id: str, order_id: str, file_id: str) -> str:
+    return f"previews/{operator_id}/{order_id}/{file_id}.pdf"
 
 
 def generate_qr_code(operator_id: str) -> str:
@@ -540,7 +515,7 @@ def generate_qr_code(operator_id: str) -> str:
 
 # ==================== Cleanup Job ====================
 async def cleanup_expired_orders():
-    """Delete files from disk for expired orders, but keep DB records."""
+    """Delete expired order objects from S3, but keep DB records."""
     try:
         cutoff_time = datetime.now(timezone.utc) - timedelta(minutes=RETENTION_MINUTES)
         cutoff_iso = cutoff_time.isoformat()
@@ -549,24 +524,32 @@ async def cleanup_expired_orders():
         cleaned = 0
 
         for order in expired_orders:
+            if order.get("files_deleted") is True:
+                continue
+
             order_id = order["order_id"]
             operator_id = order.get("operator_id", "UNK")
 
-            dir_path = order.get("order_dir")
-            order_dir = Path(dir_path) if dir_path else _order_storage_dir(operator_id, order_id)
-            if order_dir.exists():
-                shutil.rmtree(order_dir)
-                cleaned += 1
-                logger.info(f"Deleted files for order {order_id}")
+            if S3_BUCKET:
+                # Delete stored + preview objects (best-effort)
+                for f in order.get("files", []):
+                    for key in (f.get("stored_s3_key"), f.get("preview_s3_key")):
+                        if key:
+                            try:
+                                _s3.delete_object(Bucket=S3_BUCKET, Key=key)
+                            except Exception:
+                                pass
 
-            # Mark as cleaned/expired in DB (keep the record)
+            cleaned += 1
+            logger.info(f"Deleted S3 objects for order {order_id}")
+
             await db.orders.update_one(
                 {"order_id": order_id, "operator_id": operator_id},
                 {"$set": {"files_deleted": True, "files_deleted_at": datetime.now(timezone.utc).isoformat()}},
             )
 
         if cleaned > 0:
-            logger.info(f"Cleaned up files for {cleaned} expired orders (DB entries retained)")
+            logger.info(f"Cleaned up S3 objects for {cleaned} expired orders (DB entries retained)")
 
     except Exception as e:
         logger.error(f"Error in cleanup job: {e}")
@@ -764,6 +747,8 @@ async def get_operator_info(operator_id: str):
 
 @api_router.post("/upload/{operator_id}", response_model=UploadConfirmation)
 async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
+    _require_s3_configured()
+
     # If subscription inactive, QR/upload should be blocked
     await _require_active_subscription(operator_id)
 
@@ -777,8 +762,6 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
         raise HTTPException(status_code=400, detail="No files provided")
 
     order_id = await _next_order_code(operator_id)
-    order_dir = _order_storage_dir(operator_id, order_id)
-    order_dir.mkdir(exist_ok=True)
 
     file_infos = []
 
@@ -796,32 +779,32 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
                     detail=f"Unsupported file type: {file_ext}. Allowed: {', '.join(sorted(ALLOWED_EXTS))}",
                 )
 
-            safe_filename = f"{file_id}{file_ext}"
-            filepath = order_dir / safe_filename
+            stored_s3_key = _s3_key_upload(operator_id, order_id, file_id, file_ext)
+            _s3.put_object(Bucket=S3_BUCKET, Key=stored_s3_key, Body=content)
 
-            async with aiofiles.open(filepath, "wb") as f:
-                await f.write(content)
-
-            # Determine preview artifact (async generation for Office/TXT)
+            # Preview fields
             preview_status = "ready"
             preview_error = None
+            preview_s3_key = None
 
-            preview_filename = safe_filename
+            preview_filename = f"{file_id}{file_ext}"
             preview_mime_type = file.content_type or "application/octet-stream"
 
             if file_ext in CONVERT_TO_PDF_EXTS:
-                # Conversion happens on-demand when operator clicks the file.
                 preview_status = "pending"
                 preview_filename = f"{file_id}.pdf"
                 preview_mime_type = "application/pdf"
+                preview_s3_key = _s3_key_preview(operator_id, order_id, file_id)
 
             elif file_ext in IMAGE_EXTS:
-                preview_filename = safe_filename
+                preview_filename = f"{file_id}{file_ext}"
                 preview_mime_type = file.content_type or "image/*"
+                preview_s3_key = stored_s3_key
 
             elif file_ext == ".pdf":
-                preview_filename = safe_filename
+                preview_filename = f"{file_id}{file_ext}"
                 preview_mime_type = "application/pdf"
+                preview_s3_key = stored_s3_key
 
             file_infos.append(
                 {
@@ -830,7 +813,8 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
                     "size": len(content),
                     "mime_type": file.content_type or "application/octet-stream",
                     "uploaded_at": datetime.now(timezone.utc).isoformat(),
-                    "stored_filename": safe_filename,
+                    "stored_s3_key": stored_s3_key,
+                    "preview_s3_key": preview_s3_key,
                     "preview_filename": preview_filename,
                     "preview_mime_type": preview_mime_type,
                     "preview_status": preview_status,
@@ -839,28 +823,34 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
             )
 
     except HTTPException:
-        if order_dir.exists():
-            shutil.rmtree(order_dir)
+        # best-effort: delete uploaded S3 keys for this order
+        for fi in file_infos:
+            key = fi.get("stored_s3_key")
+            if key:
+                try:
+                    _s3.delete_object(Bucket=S3_BUCKET, Key=key)
+                except Exception:
+                    pass
         raise
     except Exception as e:
-        if order_dir.exists():
-            shutil.rmtree(order_dir)
+        for fi in file_infos:
+            key = fi.get("stored_s3_key")
+            if key:
+                try:
+                    _s3.delete_object(Bucket=S3_BUCKET, Key=key)
+                except Exception:
+                    pass
         raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
 
     now = datetime.now(timezone.utc)
     order_doc = {
         "order_id": order_id,
         "operator_id": operator_id,
-        "order_dir": str(order_dir),
         "files": file_infos,
         "created_at": now.isoformat(),
         "expires_at": (now + timedelta(minutes=RETENTION_MINUTES)).isoformat(),
     }
     await db.orders.insert_one(order_doc)
-
-    # NOTE: We no longer convert everything eagerly.
-    # Previews for Office/TXT are generated on-demand when the operator opens a file,
-    # and we also prefetch the next file.
 
     return UploadConfirmation(
         success=True,
@@ -911,24 +901,50 @@ async def get_order(order_id: str, current_user: dict = Depends(get_current_user
 
 @api_router.post("/orders/{order_id}/files/{file_id}/prepare-preview")
 async def prepare_preview(order_id: str, file_id: str, current_user: dict = Depends(get_current_user)):
-    """On-demand preview conversion.
+    """Enqueue preview conversion job to SQS (no conversion in API)."""
+    _require_s3_configured()
+    _require_sqs_configured()
 
-    Only converts the clicked file if it's pending.
-    """
     operator_id = current_user["operator_id"]
-    order = await db.orders.find_one({"order_id": order_id, "operator_id": operator_id}, {"_id": 0})
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
 
-    files = order.get("files", [])
-    f = next((x for x in files if x.get("file_id") == file_id), None)
+    # Atomically move from pending -> converting to avoid double-enqueue
+    res = await db.orders.update_one(
+        {
+            "order_id": order_id,
+            "operator_id": operator_id,
+            "files": {"$elemMatch": {"file_id": file_id, "preview_status": "pending"}},
+        },
+        {"$set": {"files.$.preview_status": "converting", "files.$.preview_error": None}},
+    )
+
+    if res.modified_count == 0:
+        # Either already converting/ready/failed, or not found
+        order = await db.orders.find_one({"order_id": order_id, "operator_id": operator_id}, {"_id": 0})
+        if not order:
+            raise HTTPException(status_code=404, detail="Order not found")
+        f = next((x for x in order.get("files", []) if x.get("file_id") == file_id), None)
+        if not f:
+            raise HTTPException(status_code=404, detail="File not found")
+        return {"success": True, "status": f.get("preview_status")}
+
+    order = await db.orders.find_one({"order_id": order_id, "operator_id": operator_id}, {"_id": 0})
+    f = next((x for x in order.get("files", []) if x.get("file_id") == file_id), None) if order else None
     if not f:
         raise HTTPException(status_code=404, detail="File not found")
 
-    if f.get("preview_status") == "pending":
-        asyncio.create_task(_convert_single_preview(order_id, operator_id, file_id))
+    body = {
+        "order_id": order_id,
+        "operator_id": operator_id,
+        "file_id": file_id,
+        "stored_s3_key": f.get("stored_s3_key"),
+        "preview_s3_key": f.get("preview_s3_key"),
+        "mime_type": f.get("mime_type"),
+        "filename": f.get("filename"),
+    }
 
-    return {"success": True}
+    _sqs.send_message(QueueUrl=SQS_QUEUE_URL, MessageBody=json.dumps(body))
+
+    return {"success": True, "status": "converting"}
 
 
 @api_router.get("/orders/{order_id}/files/{file_id}")
@@ -939,6 +955,8 @@ async def get_file(
     token: Optional[str] = None,
     authorization: Optional[str] = Header(None),
 ):
+    _require_s3_configured()
+
     # Allow token via query string for <img>/<iframe> previews
     if authorization and authorization.startswith("Bearer "):
         current_user = await _get_user_from_token(authorization.split(" ")[1])
@@ -946,12 +964,16 @@ async def get_file(
         current_user = await _get_user_from_token(token)
     else:
         raise HTTPException(status_code=401, detail="Not authenticated")
+
     order = await db.orders.find_one(
         {"order_id": order_id, "operator_id": current_user["operator_id"]},
         {"_id": 0},
     )
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+
+    if order.get("files_deleted") is True:
+        raise HTTPException(status_code=410, detail="Files deleted")
 
     # Allow preview/download/print even if subscription inactive, but only while order is still within retention.
     try:
@@ -961,34 +983,34 @@ async def get_file(
     if expires_at and expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Order expired")
 
-    file_info = next((f for f in order["files"] if f["file_id"] == file_id), None)
+    file_info = next((f for f in order.get("files", []) if f.get("file_id") == file_id), None)
     if not file_info:
         raise HTTPException(status_code=404, detail="File not found")
 
-    filename_key = "preview_filename" if preview else "stored_filename"
-    mime_key = "preview_mime_type" if preview else "mime_type"
-
-    dir_path = order.get("order_dir")
-    order_dir = Path(dir_path) if dir_path else _order_storage_dir(order.get("operator_id", "UNK"), order_id)
-
-    media_type = file_info.get(mime_key, file_info["mime_type"])
-
-    filepath = order_dir / file_info.get(filename_key, file_info["stored_filename"])
-    if not filepath.exists():
-        raise HTTPException(status_code=404, detail="File not found on disk")
-
-    media_type = file_info.get(mime_key, file_info["mime_type"])
-
-    # For in-browser preview we must avoid forcing download.
-    # Passing filename triggers Content-Disposition: attachment in many browsers.
     if preview:
-        return FileResponse(filepath, media_type=media_type, headers={"Content-Disposition": "inline"})
+        status = file_info.get("preview_status")
+        if status in ("pending", "converting"):
+            raise HTTPException(status_code=409, detail="Preview not ready")
+        if status == "failed":
+            raise HTTPException(status_code=422, detail="Preview generation failed")
 
-    return FileResponse(
-        filepath,
-        media_type=media_type,
-        filename=file_info["filename"],
+        key = file_info.get("preview_s3_key") or file_info.get("stored_s3_key")
+        media_type = file_info.get("preview_mime_type") or file_info.get("mime_type")
+    else:
+        key = file_info.get("stored_s3_key")
+        media_type = file_info.get("mime_type")
+
+    if not key:
+        raise HTTPException(status_code=404, detail="File key not found")
+
+    url = _s3.generate_presigned_url(
+        ClientMethod="get_object",
+        Params={"Bucket": S3_BUCKET, "Key": key},
+        ExpiresIn=300,
     )
+
+    # Let browser fetch directly from S3
+    return RedirectResponse(url=url, status_code=302)
 
 
 app.include_router(api_router)
