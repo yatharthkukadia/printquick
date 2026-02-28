@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import random
 import string
+import asyncio
 from pymongo import ReturnDocument
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import letter
@@ -52,6 +53,9 @@ QR_DIR.mkdir(exist_ok=True)
 MAX_FILES_PER_ORDER = 10
 MAX_FILE_SIZE = 25 * 1024 * 1024  # 25MB
 RETENTION_MINUTES = 15
+
+# Preview conversion settings
+MAX_CONCURRENT_CONVERSIONS = int(os.environ.get("MAX_CONCURRENT_CONVERSIONS", "1"))
 
 OPERATOR_CODE_LEN = 4
 ORDER_CODE_WIDTH = 4
@@ -139,6 +143,8 @@ class FileInfo(BaseModel):
     uploaded_at: str
     preview_filename: str
     preview_mime_type: str
+    preview_status: Optional[str] = None  # pending|ready|failed
+    preview_error: Optional[str] = None
 
 
 class OrderResponse(BaseModel):
@@ -427,6 +433,76 @@ def _office_to_pdf(input_path: Path, out_dir: Path) -> Path:
     return output_pdf
 
 
+# Global semaphore to avoid spawning many LibreOffice conversions in parallel
+_CONVERT_SEM = asyncio.Semaphore(MAX_CONCURRENT_CONVERSIONS)
+
+
+async def _convert_order_previews(order_id: str, operator_id: str) -> None:
+    """Background conversion for preview artifacts.
+
+    Updates db.orders.files[].preview_status.
+    """
+    async with _CONVERT_SEM:
+        try:
+            order = await db.orders.find_one({"order_id": order_id, "operator_id": operator_id}, {"_id": 0})
+            if not order:
+                return
+
+            dir_path = order.get("order_dir")
+            order_dir = Path(dir_path) if dir_path else _order_storage_dir(operator_id, order_id)
+
+            files = order.get("files", [])
+            for f in files:
+                if f.get("preview_status") != "pending":
+                    continue
+
+                file_id = f.get("file_id")
+                stored = f.get("stored_filename")
+                if not file_id or not stored:
+                    continue
+
+                src_path = order_dir / stored
+                dst_pdf_name = f"{file_id}.pdf"
+                dst_pdf_path = order_dir / dst_pdf_name
+
+                try:
+                    ext = Path(stored).suffix.lower()
+                    if ext == ".txt":
+                        await asyncio.to_thread(_txt_to_pdf, src_path, dst_pdf_path)
+                    else:
+                        converted_pdf = await asyncio.to_thread(_office_to_pdf, src_path, order_dir)
+                        # LibreOffice outputs <stem>.pdf; rename to stable name
+                        if converted_pdf.name != dst_pdf_name:
+                            shutil.move(str(converted_pdf), str(dst_pdf_path))
+
+                    await db.orders.update_one(
+                        {"order_id": order_id, "operator_id": operator_id, "files.file_id": file_id},
+                        {
+                            "$set": {
+                                "files.$.preview_filename": dst_pdf_name,
+                                "files.$.preview_mime_type": "application/pdf",
+                                "files.$.preview_status": "ready",
+                                "files.$.preview_error": None,
+                            }
+                        },
+                    )
+
+                except Exception as e:
+                    logger.error(f"Preview conversion failed for order={order_id} file={file_id}: {e}")
+                    await db.orders.update_one(
+                        {"order_id": order_id, "operator_id": operator_id, "files.file_id": file_id},
+                        {
+                            "$set": {
+                                "files.$.preview_status": "failed",
+                                "files.$.preview_error": str(e)[:300],
+                            }
+                        },
+                    )
+
+        except Exception as e:
+            logger.error(f"Background conversion failed for order={order_id}: {e}")
+
+
 def generate_qr_code(operator_id: str) -> str:
     """Generate high-contrast QR code optimized for instant scanning and auto-redirect.
     
@@ -701,6 +777,7 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
     order_dir.mkdir(exist_ok=True)
 
     file_infos = []
+    needs_conversion = False
 
     try:
         for file in files:
@@ -722,30 +799,21 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
             async with aiofiles.open(filepath, "wb") as f:
                 await f.write(content)
 
-            # Determine preview artifact
+            # Determine preview artifact (async generation for Office/TXT)
+            preview_status = "ready"
+            preview_error = None
+
             preview_filename = safe_filename
             preview_mime_type = file.content_type or "application/octet-stream"
 
             if file_ext in CONVERT_TO_PDF_EXTS:
-                try:
-                    if file_ext == ".txt":
-                        preview_filename = f"{file_id}.pdf"
-                        _txt_to_pdf(filepath, order_dir / preview_filename)
-                    else:
-                        converted_pdf = _office_to_pdf(filepath, order_dir)
-                        preview_filename = f"{file_id}.pdf"
-                        # LibreOffice outputs <stem>.pdf; rename to stable name
-                        if converted_pdf.name != preview_filename:
-                            shutil.move(str(converted_pdf), str(order_dir / preview_filename))
-                    preview_mime_type = "application/pdf"
-                except Exception as e:
-                    logger.error(f"Conversion failed for {file.filename}: {e}")
-                    # Keep original as preview; frontend will treat as non-previewable
-                    preview_filename = safe_filename
-                    preview_mime_type = file.content_type or "application/octet-stream"
+                # We'll convert in background
+                preview_status = "pending"
+                preview_filename = f"{file_id}.pdf"
+                preview_mime_type = "application/pdf"
+                needs_conversion = True
 
             elif file_ext in IMAGE_EXTS:
-                # images are previewable as-is
                 preview_filename = safe_filename
                 preview_mime_type = file.content_type or "image/*"
 
@@ -763,6 +831,8 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
                     "stored_filename": safe_filename,
                     "preview_filename": preview_filename,
                     "preview_mime_type": preview_mime_type,
+                    "preview_status": preview_status,
+                    "preview_error": preview_error,
                 }
             )
 
@@ -785,6 +855,10 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
         "expires_at": (now + timedelta(minutes=RETENTION_MINUTES)).isoformat(),
     }
     await db.orders.insert_one(order_doc)
+
+    if needs_conversion:
+        # Fire-and-forget background conversion (previews become available later)
+        asyncio.create_task(_convert_order_previews(order_id, operator_id))
 
     return UploadConfirmation(
         success=True,

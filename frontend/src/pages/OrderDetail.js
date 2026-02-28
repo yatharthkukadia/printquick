@@ -28,17 +28,35 @@ const OrderDetail = () => {
 
   useEffect(() => {
     fetchOrder();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orderId]);
+    // Poll while previews are pending
+    const t = setInterval(() => {
+      if (!order) return;
+      const hasPending = (order.files || []).some((f) => f.preview_status === "pending");
+      if (hasPending) fetchOrder(true);
+    }, 2000);
 
-  const fetchOrder = async () => {
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orderId, order]);
+
+  const fetchOrder = async (silent = false) => {
     try {
       const response = await api.get(`/orders/${orderId}`);
       setOrder(response.data);
-      if (response.data.files.length > 0) setSelectedFile(response.data.files[0]);
+
+      // Keep current selection stable while polling
+      if (response.data.files.length > 0) {
+        const currentId = selectedFile?.file_id;
+        const nextSelected = currentId
+          ? response.data.files.find((f) => f.file_id === currentId) || response.data.files[0]
+          : response.data.files[0];
+        setSelectedFile(nextSelected);
+      }
     } catch {
-      toast.error("Failed to load order");
-      navigate("/dashboard");
+      if (!silent) {
+        toast.error("Failed to load order");
+        navigate("/dashboard");
+      }
     } finally {
       setLoading(false);
     }
@@ -311,6 +329,21 @@ const OrderDetail = () => {
                         <Download className="w-4 h-4 mr-2" /> Download File
                       </Button>
                     </div>
+                  </div>
+                ) : selectedFile.preview_status === "pending" ? (
+                  <div className="text-center py-16" data-testid="preview-pending-state">
+                    <div className="w-12 h-12 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
+                    <p className="text-gray-700 font-medium">Generating preview…</p>
+                    <p className="text-sm text-gray-500">This usually takes a few seconds for Office files.</p>
+                  </div>
+                ) : selectedFile.preview_status === "failed" ? (
+                  <div className="space-y-4" data-testid="preview-failed-state">
+                    <Alert variant="warning">
+                      <AlertDescription className="text-orange-800 flex items-center gap-2">
+                        <AlertCircle className="h-4 w-4 text-orange-600" />
+                        Preview generation failed. Use download to view the file.
+                      </AlertDescription>
+                    </Alert>
                   </div>
                 ) : canPreview(selectedFile.preview_mime_type || selectedFile.mime_type) ? (
                   <div className="bg-gray-100 rounded-lg overflow-hidden" data-testid="file-preview">
