@@ -437,70 +437,64 @@ def _office_to_pdf(input_path: Path, out_dir: Path) -> Path:
 _CONVERT_SEM = asyncio.Semaphore(MAX_CONCURRENT_CONVERSIONS)
 
 
-async def _convert_order_previews(order_id: str, operator_id: str) -> None:
-    """Background conversion for preview artifacts.
-
-    Updates db.orders.files[].preview_status.
-    """
+async def _convert_single_preview(order_id: str, operator_id: str, file_id: str) -> None:
+    """Convert a single file's preview if it's pending."""
     async with _CONVERT_SEM:
         try:
             order = await db.orders.find_one({"order_id": order_id, "operator_id": operator_id}, {"_id": 0})
             if not order:
                 return
 
+            f = next((x for x in order.get("files", []) if x.get("file_id") == file_id), None)
+            if not f or f.get("preview_status") != "pending":
+                return
+
             dir_path = order.get("order_dir")
             order_dir = Path(dir_path) if dir_path else _order_storage_dir(operator_id, order_id)
 
-            files = order.get("files", [])
-            for f in files:
-                if f.get("preview_status") != "pending":
-                    continue
+            stored = f.get("stored_filename")
+            if not stored:
+                return
 
-                file_id = f.get("file_id")
-                stored = f.get("stored_filename")
-                if not file_id or not stored:
-                    continue
+            src_path = order_dir / stored
+            dst_pdf_name = f"{file_id}.pdf"
+            dst_pdf_path = order_dir / dst_pdf_name
 
-                src_path = order_dir / stored
-                dst_pdf_name = f"{file_id}.pdf"
-                dst_pdf_path = order_dir / dst_pdf_name
+            try:
+                ext = Path(stored).suffix.lower()
+                if ext == ".txt":
+                    await asyncio.to_thread(_txt_to_pdf, src_path, dst_pdf_path)
+                else:
+                    converted_pdf = await asyncio.to_thread(_office_to_pdf, src_path, order_dir)
+                    if converted_pdf.name != dst_pdf_name:
+                        shutil.move(str(converted_pdf), str(dst_pdf_path))
 
-                try:
-                    ext = Path(stored).suffix.lower()
-                    if ext == ".txt":
-                        await asyncio.to_thread(_txt_to_pdf, src_path, dst_pdf_path)
-                    else:
-                        converted_pdf = await asyncio.to_thread(_office_to_pdf, src_path, order_dir)
-                        # LibreOffice outputs <stem>.pdf; rename to stable name
-                        if converted_pdf.name != dst_pdf_name:
-                            shutil.move(str(converted_pdf), str(dst_pdf_path))
+                await db.orders.update_one(
+                    {"order_id": order_id, "operator_id": operator_id, "files.file_id": file_id},
+                    {
+                        "$set": {
+                            "files.$.preview_filename": dst_pdf_name,
+                            "files.$.preview_mime_type": "application/pdf",
+                            "files.$.preview_status": "ready",
+                            "files.$.preview_error": None,
+                        }
+                    },
+                )
 
-                    await db.orders.update_one(
-                        {"order_id": order_id, "operator_id": operator_id, "files.file_id": file_id},
-                        {
-                            "$set": {
-                                "files.$.preview_filename": dst_pdf_name,
-                                "files.$.preview_mime_type": "application/pdf",
-                                "files.$.preview_status": "ready",
-                                "files.$.preview_error": None,
-                            }
-                        },
-                    )
-
-                except Exception as e:
-                    logger.error(f"Preview conversion failed for order={order_id} file={file_id}: {e}")
-                    await db.orders.update_one(
-                        {"order_id": order_id, "operator_id": operator_id, "files.file_id": file_id},
-                        {
-                            "$set": {
-                                "files.$.preview_status": "failed",
-                                "files.$.preview_error": str(e)[:300],
-                            }
-                        },
-                    )
+            except Exception as e:
+                logger.error(f"Preview conversion failed for order={order_id} file={file_id}: {e}")
+                await db.orders.update_one(
+                    {"order_id": order_id, "operator_id": operator_id, "files.file_id": file_id},
+                    {
+                        "$set": {
+                            "files.$.preview_status": "failed",
+                            "files.$.preview_error": str(e)[:300],
+                        }
+                    },
+                )
 
         except Exception as e:
-            logger.error(f"Background conversion failed for order={order_id}: {e}")
+            logger.error(f"Background conversion failed for order={order_id} file={file_id}: {e}")
 
 
 def generate_qr_code(operator_id: str) -> str:
@@ -856,9 +850,9 @@ async def upload_files(operator_id: str, files: List[UploadFile] = File(...)):
     }
     await db.orders.insert_one(order_doc)
 
-    if needs_conversion:
-        # Fire-and-forget background conversion (previews become available later)
-        asyncio.create_task(_convert_order_previews(order_id, operator_id))
+    # NOTE: We no longer convert everything eagerly.
+    # Previews for Office/TXT are generated on-demand when the operator opens a file,
+    # and we also prefetch the next file.
 
     return UploadConfirmation(
         success=True,
@@ -905,6 +899,35 @@ async def get_order(order_id: str, current_user: dict = Depends(get_current_user
         raise HTTPException(status_code=410, detail="Order expired")
 
     return OrderResponse(**order)
+
+
+@api_router.post("/orders/{order_id}/files/{file_id}/prepare-preview")
+async def prepare_preview(order_id: str, file_id: str, current_user: dict = Depends(get_current_user)):
+    """On-demand preview conversion + prefetch next pending file."""
+    operator_id = current_user["operator_id"]
+    order = await db.orders.find_one({"order_id": order_id, "operator_id": operator_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    files = order.get("files", [])
+    idx = next((i for i, f in enumerate(files) if f.get("file_id") == file_id), None)
+    if idx is None:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    # Convert requested file if pending
+    if files[idx].get("preview_status") == "pending":
+        asyncio.create_task(_convert_single_preview(order_id, operator_id, file_id))
+
+    # Prefetch next pending file (best-effort)
+    next_file = None
+    for f in files[idx + 1 :]:
+        if f.get("preview_status") == "pending":
+            next_file = f.get("file_id")
+            break
+    if next_file:
+        asyncio.create_task(_convert_single_preview(order_id, operator_id, next_file))
+
+    return {"success": True}
 
 
 @api_router.get("/orders/{order_id}/files/{file_id}")

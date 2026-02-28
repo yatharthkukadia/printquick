@@ -28,12 +28,13 @@ const OrderDetail = () => {
 
   useEffect(() => {
     fetchOrder();
-    // Poll while previews are pending
+
+    // If a preview is pending, keep polling to pick up when it becomes ready.
     const t = setInterval(() => {
       if (!order) return;
       const hasPending = (order.files || []).some((f) => f.preview_status === "pending");
       if (hasPending) fetchOrder(true);
-    }, 2000);
+    }, 1500);
 
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -214,7 +215,16 @@ const OrderDetail = () => {
                   return (
                     <div
                       key={file.file_id}
-                      onClick={() => setSelectedFile(file)}
+                      onClick={async () => {
+                        setSelectedFile(file);
+                        if (file.preview_status === "pending") {
+                          try {
+                            await api.post(`/orders/${orderId}/files/${file.file_id}/prepare-preview`);
+                          } catch {
+                            // ignore; polling / download still works
+                          }
+                        }
+                      }}
                       className={`p-3 rounded-lg cursor-pointer border transition-colors ${
                         isSelected ? "bg-indigo-50 border-indigo-500" : "bg-white border-gray-200"
                       }`}
