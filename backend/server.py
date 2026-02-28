@@ -540,12 +540,14 @@ def generate_qr_code(operator_id: str) -> str:
 
 # ==================== Cleanup Job ====================
 async def cleanup_expired_orders():
-    # Delete orders and files older than RETENTION_MINUTES.
+    """Delete files from disk for expired orders, but keep DB records."""
     try:
         cutoff_time = datetime.now(timezone.utc) - timedelta(minutes=RETENTION_MINUTES)
         cutoff_iso = cutoff_time.isoformat()
 
         expired_orders = await db.orders.find({"created_at": {"$lt": cutoff_iso}}, {"_id": 0}).to_list(1000)
+        cleaned = 0
+
         for order in expired_orders:
             order_id = order["order_id"]
             operator_id = order.get("operator_id", "UNK")
@@ -554,11 +556,18 @@ async def cleanup_expired_orders():
             order_dir = Path(dir_path) if dir_path else _order_storage_dir(operator_id, order_id)
             if order_dir.exists():
                 shutil.rmtree(order_dir)
+                cleaned += 1
                 logger.info(f"Deleted files for order {order_id}")
 
-        result = await db.orders.delete_many({"created_at": {"$lt": cutoff_iso}})
-        if result.deleted_count > 0:
-            logger.info(f"Cleaned up {result.deleted_count} expired orders")
+            # Mark as cleaned/expired in DB (keep the record)
+            await db.orders.update_one(
+                {"order_id": order_id, "operator_id": operator_id},
+                {"$set": {"files_deleted": True, "files_deleted_at": datetime.now(timezone.utc).isoformat()}},
+            )
+
+        if cleaned > 0:
+            logger.info(f"Cleaned up files for {cleaned} expired orders (DB entries retained)")
+
     except Exception as e:
         logger.error(f"Error in cleanup job: {e}")
 
