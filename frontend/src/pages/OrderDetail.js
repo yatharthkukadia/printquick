@@ -24,6 +24,7 @@ const OrderDetail = () => {
   const [order, setOrder] = useState(null);
   const [loading, setLoading] = useState(true);
   const [selectedFileId, setSelectedFileId] = useState(null);
+  const selectedFileIdRef = useRef(null);
   const orderRef = useRef(null);
   const [previewError, setPreviewError] = useState({});
 
@@ -47,9 +48,11 @@ const OrderDetail = () => {
       setOrder(response.data);
       orderRef.current = response.data;
 
-      // Initialize selection once
-      if (!selectedFileId && response.data.files.length > 0) {
-        setSelectedFileId(response.data.files[0].file_id);
+      // Initialize selection once (safe against stale closures)
+      if (response.data.files.length > 0) {
+        const firstId = response.data.files[0].file_id;
+        setSelectedFileId((prev) => prev || selectedFileIdRef.current || firstId);
+        selectedFileIdRef.current = selectedFileIdRef.current || firstId;
       }
     } catch {
       if (!silent) {
@@ -220,6 +223,7 @@ const OrderDetail = () => {
                       key={file.file_id}
                       onClick={async () => {
                         setSelectedFileId(file.file_id);
+                        selectedFileIdRef.current = file.file_id;
                         if (file.preview_status === "pending") {
                           try {
                             await api.post(`/orders/${orderId}/files/${file.file_id}/prepare-preview`);
